@@ -257,7 +257,7 @@ func (s *CommodityService) calculateInternalAverage(commodityName string, from, 
 func (s *CommodityService) GetRealtimeDashboardPrices(ctx context.Context, query domain.MarketPriceQuery) ([]domain.DashboardCommodityPrice, error) {
 	cacheKey := fmt.Sprintf("tandur:realtime_dashboard:%s:%s", query.KodeProvinsi, query.KodeKabKota)
 	if s.realtimeCache != nil {
-		if cached, ok := s.realtimeCache.GetRealtimePrices(ctx, cacheKey); ok && len(cached) > 0 {
+		if cached, ok := s.realtimeCache.GetRealtimePrices(ctx, cacheKey); ok && !isAllZeroDashboardPrices(cached) {
 			return cached, nil
 		}
 	}
@@ -274,7 +274,7 @@ func (s *CommodityService) GetRealtimeDashboardPrices(ctx context.Context, query
 
 	var results []domain.DashboardCommodityPrice
 
-	if len(sp2kpPrices) > 0 {
+	if len(sp2kpPrices) > 0 && !isAllZeroPrices(sp2kpPrices) {
 		// Tampilkan SEMUA komoditas sesuai yang ada di SP2KP Kemendag (tanpa kategori)
 		for _, sp := range sp2kpPrices {
 			todayAvg, todayCount := s.calculateInternalAverage(sp.VariantNama, todayStart, now)
@@ -389,8 +389,8 @@ func (s *CommodityService) GetRealtimeDashboardPrices(ctx context.Context, query
 		}
 	}
 
-	// Simpan ke cache 10 menit
-	if s.realtimeCache != nil && len(results) > 0 {
+	// Simpan ke cache 10 menit hanya jika hasil valid (tidak bernilai 0 semua)
+	if s.realtimeCache != nil && !isAllZeroDashboardPrices(results) {
 		_ = s.realtimeCache.SetRealtimePrices(ctx, cacheKey, results, RealtimeMarketPriceCacheTTL)
 	}
 
@@ -475,63 +475,77 @@ func (s *CommodityService) GetMarketPrices(ctx context.Context, query domain.Mar
 		return nil, errors.New("market price provider tidak tersedia")
 	}
 
+	prevWeekday := func(d time.Time) time.Time {
+		prev := d.AddDate(0, 0, -1)
+		for prev.Weekday() == time.Saturday || prev.Weekday() == time.Sunday {
+			prev = prev.AddDate(0, 0, -1)
+		}
+		return prev
+	}
+
 	// 1. Tentukan tanggal acuan jika tidak diisi oleh caller
 	explicitTanggal := query.Tanggal != ""
+	baseTime := time.Now()
 	if !explicitTanggal {
-		query.Tanggal = time.Now().Format("2006-01-02")
+		query.Tanggal = baseTime.Format("2006-01-02")
+	} else if parsed, err := time.Parse("2006-01-02", query.Tanggal); err == nil {
+		baseTime = parsed
 	}
 
-	// 2. Tentukan tanggal pembanding (default: H-1 dari tanggal)
+	// 2. Tentukan tanggal pembanding (default: hari kerja sebelumnya dari tanggal acuan)
 	if query.TanggalPembanding == "" {
-		if t, err := time.Parse("2006-01-02", query.Tanggal); err == nil {
-			query.TanggalPembanding = t.AddDate(0, 0, -1).Format("2006-01-02")
-		} else {
-			query.TanggalPembanding = time.Now().AddDate(0, 0, -1).Format("2006-01-02")
-		}
+		query.TanggalPembanding = prevWeekday(baseTime).Format("2006-01-02")
 	}
 
-	// 3. Periksa Cache Redis terlebih dahulu (TTL 6 jam)
+	// 3. Periksa Cache Redis terlebih dahulu (TTL 6 jam), abaikan jika semua harga bernilai 0
 	cacheKey := fmt.Sprintf("sp2kp:prices:%s:%s:%s:%s", query.Tanggal, query.TanggalPembanding, query.KodeProvinsi, query.KodeKabKota)
 	if s.marketPriceCache != nil {
-		if cached, ok := s.marketPriceCache.GetMarketPrices(ctx, cacheKey); ok && len(cached) > 0 {
+		if cached, ok := s.marketPriceCache.GetMarketPrices(ctx, cacheKey); ok && !isAllZeroPrices(cached) {
 			return cached, nil
 		}
 	}
 
 	// 4. Cache MISS -> Panggil API eksternal SP2KP Kemendag
 	prices, err := s.marketPriceProvider.GetCommodityPrices(ctx, query)
+
+	// 5. Fallback cerdas: Jika caller tidak menentukan tanggal spesifik dan hasil hari ini masih 0 / kosong / gagal
+	// (mis. pagi hari sebelum rilis, akhir pekan Sabtu/Minggu, atau libur nasional),
+	// telusuri mundur hingga 10 hari terakhir untuk menemukan harga hari kerja terbaru yang sudah dipublikasikan SP2KP.
+	if !explicitTanggal && (err != nil || isAllZeroPrices(prices)) {
+		for daysAgo := 1; daysAgo <= 10; daysAgo++ {
+			targetTime := baseTime.AddDate(0, 0, -daysAgo)
+			fallbackDate := targetTime.Format("2006-01-02")
+			fallbackCompare := prevWeekday(targetTime).Format("2006-01-02")
+			fallbackKey := fmt.Sprintf("sp2kp:prices:%s:%s:%s:%s", fallbackDate, fallbackCompare, query.KodeProvinsi, query.KodeKabKota)
+
+			if s.marketPriceCache != nil {
+				if cachedFallback, ok := s.marketPriceCache.GetMarketPrices(ctx, fallbackKey); ok && !isAllZeroPrices(cachedFallback) {
+					_ = s.marketPriceCache.SetMarketPrices(ctx, cacheKey, cachedFallback, RealtimeMarketPriceCacheTTL)
+					return cachedFallback, nil
+				}
+			}
+
+			fallbackQuery := query
+			fallbackQuery.Tanggal = fallbackDate
+			fallbackQuery.TanggalPembanding = fallbackCompare
+
+			fallbackPrices, errFallback := s.marketPriceProvider.GetCommodityPrices(ctx, fallbackQuery)
+			if errFallback == nil && !isAllZeroPrices(fallbackPrices) {
+				if s.marketPriceCache != nil {
+					_ = s.marketPriceCache.SetMarketPrices(ctx, fallbackKey, fallbackPrices, MarketPriceCacheTTL)
+					_ = s.marketPriceCache.SetMarketPrices(ctx, cacheKey, fallbackPrices, RealtimeMarketPriceCacheTTL)
+				}
+				return fallbackPrices, nil
+			}
+		}
+	}
+
 	if err != nil {
 		return nil, err
 	}
 
-	// 5. Fallback cerdas: Jika caller tidak menentukan tanggal spesifik dan hasil hari ini masih 0 (belum rilis hari ini),
-	// otomatis ambil data harga hari kerja kemarin (H-1) yang sudah resmi dipublikasikan
-	if !explicitTanggal && len(prices) > 0 && isAllZeroPrices(prices) {
-		fallbackDate := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
-		fallbackCompare := time.Now().AddDate(0, 0, -2).Format("2006-01-02")
-		fallbackKey := fmt.Sprintf("sp2kp:prices:%s:%s:%s:%s", fallbackDate, fallbackCompare, query.KodeProvinsi, query.KodeKabKota)
-
-		if s.marketPriceCache != nil {
-			if cachedFallback, ok := s.marketPriceCache.GetMarketPrices(ctx, fallbackKey); ok && len(cachedFallback) > 0 {
-				return cachedFallback, nil
-			}
-		}
-
-		fallbackQuery := query
-		fallbackQuery.Tanggal = fallbackDate
-		fallbackQuery.TanggalPembanding = fallbackCompare
-
-		fallbackPrices, errFallback := s.marketPriceProvider.GetCommodityPrices(ctx, fallbackQuery)
-		if errFallback == nil && len(fallbackPrices) > 0 && !isAllZeroPrices(fallbackPrices) {
-			if s.marketPriceCache != nil {
-				_ = s.marketPriceCache.SetMarketPrices(ctx, fallbackKey, fallbackPrices, MarketPriceCacheTTL)
-			}
-			return fallbackPrices, nil
-		}
-	}
-
 	// 6. Simpan hasil ke cache Redis dengan durasi 6 jam (jika data valid / tidak bernilai 0 semua)
-	if s.marketPriceCache != nil && len(prices) > 0 && !isAllZeroPrices(prices) {
+	if s.marketPriceCache != nil && !isAllZeroPrices(prices) {
 		_ = s.marketPriceCache.SetMarketPrices(ctx, cacheKey, prices, MarketPriceCacheTTL)
 	}
 
@@ -539,8 +553,23 @@ func (s *CommodityService) GetMarketPrices(ctx context.Context, query domain.Mar
 }
 
 func isAllZeroPrices(prices []domain.SP2KPCommodityPrice) bool {
+	if len(prices) == 0 {
+		return true
+	}
 	for _, p := range prices {
 		if p.Harga > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllZeroDashboardPrices(prices []domain.DashboardCommodityPrice) bool {
+	if len(prices) == 0 {
+		return true
+	}
+	for _, p := range prices {
+		if p.AveragePrice > 0 {
 			return false
 		}
 	}

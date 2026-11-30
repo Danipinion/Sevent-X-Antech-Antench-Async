@@ -235,6 +235,36 @@ func TestCommodityService_GetMarketPrices_FallbackOnZero(t *testing.T) {
 	}
 }
 
+func TestCommodityService_GetMarketPrices_FallbackAcrossWeekend(t *testing.T) {
+	today := time.Now().Format("2006-01-02")
+	sunday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	saturday := time.Now().AddDate(0, 0, -2).Format("2006-01-02")
+	friday := time.Now().AddDate(0, 0, -3).Format("2006-01-02")
+
+	mockProvider := &mockMarketPriceProvider{
+		results: map[string][]domain.SP2KPCommodityPrice{
+			today:    {{VariantID: 52, VariantNama: "Beras Medium", Harga: 0}},
+			sunday:   {{VariantID: 52, VariantNama: "Beras Medium", Harga: 0}},
+			saturday: {{VariantID: 52, VariantNama: "Beras Medium", Harga: 0}},
+			friday:   {{VariantID: 52, VariantNama: "Beras Medium", SatuanDisplay: "kg", Harga: 14026, HargaPembanding: 14025}},
+		},
+	}
+
+	commodityRepo := persistence.NewMemoryCommodityRepository()
+	service := application.NewCommodityService(commodityRepo, mockProvider)
+
+	commodities, err := service.ListCommodities(context.Background())
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if len(commodities) != 1 {
+		t.Fatalf("Expected 1 commodity, got %d", len(commodities))
+	}
+	if commodities[0].CurrentMarketPrice != 14026 || commodities[0].BasePrice != 14025 {
+		t.Errorf("Expected friday fallback prices (Base=14025, Current=14026), got Base=%f Current=%f", commodities[0].BasePrice, commodities[0].CurrentMarketPrice)
+	}
+}
+
 func TestHTTP_MarketPricesEndpoints(t *testing.T) {
 	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mockResp := map[string]interface{}{
